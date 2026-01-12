@@ -34,23 +34,29 @@ func (hm *HostManager) AddOrUpdateARP(mac string, ip net.IP, vendor string) (boo
 		info = &hostInfo{
 			MAC:    mac,
 			Vendor: vendor,
-			IPs:    []net.IP{ip}, // 初始化 IP 列表
+			IPs:    []hostIP{},
 		}
 		hm.hosts[mac] = info
-		return true, true
+		isNewHost = true
 	}
 
-	// 检查 IP 是否已存在，避免重复
-	ipExists := false
-	for _, existingIP := range info.IPs {
-		if existingIP.Equal(ip) {
-			ipExists = true
-			break
-		}
+	ip4 := ip
+	if ip4 != nil {
+		ip4 = ip4.To4()
 	}
-	if !ipExists {
-		info.IPs = append(info.IPs, ip)
-		isNewIP = true
+	if ip4 != nil {
+		entry := findIPEntry(info.IPs, ip4)
+		if entry == nil {
+			info.IPs = append(info.IPs, hostIP{
+				IP:     cloneIP(ip4),
+				Source: ipSourceARP,
+				L2Only: false,
+			})
+			isNewIP = true
+		} else {
+			entry.Source |= ipSourceARP
+			entry.L2Only = false
+		}
 	}
 	
 	// 更新 Vendor，如果之前是空的或者Unknown
@@ -62,7 +68,7 @@ func (hm *HostManager) AddOrUpdateARP(mac string, ip net.IP, vendor string) (boo
 }
 
 // AddOrUpdateDCP 处理 DCP 发现结果
-func (hm *HostManager) AddOrUpdateDCP(mac string, ip net.IP, name, vendorID, deviceID string) {
+func (hm *HostManager) AddOrUpdateDCP(mac string, ip net.IP, mask net.IPMask, gw net.IP, name, vendorID, deviceID string, l2Only bool) {
 	hm.mu.Lock()
 	defer hm.mu.Unlock()
 
@@ -70,22 +76,39 @@ func (hm *HostManager) AddOrUpdateDCP(mac string, ip net.IP, name, vendorID, dev
 	if !exists {
 		info = &hostInfo{
 			MAC: mac,
-			IPs: []net.IP{}, 
+			IPs: []hostIP{},
 		}
 		hm.hosts[mac] = info
 	}
 
-	// Update IP if valid (DCP might return 0.0.0.0)
-	if ip != nil && !ip.IsUnspecified() {
-		exists := false
-		for _, existing := range info.IPs {
-			if existing.Equal(ip) {
-				exists = true
-				break
-			}
+	if ip == nil {
+		ip = net.IPv4zero
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		ip4 = net.IPv4zero
+		l2Only = true
+	}
+
+	entry := findIPEntry(info.IPs, ip4)
+	if entry == nil {
+		info.IPs = append(info.IPs, hostIP{
+			IP:      cloneIP(ip4),
+			Mask:    cloneMask(mask),
+			Gateway: cloneIP(gw),
+			Source:  ipSourceDCP,
+			L2Only:  l2Only,
+		})
+	} else {
+		entry.Source |= ipSourceDCP
+		if entry.Mask == nil && mask != nil {
+			entry.Mask = cloneMask(mask)
 		}
-		if !exists {
-			info.IPs = append(info.IPs, ip)
+		if entry.Gateway == nil && gw != nil {
+			entry.Gateway = cloneIP(gw)
+		}
+		if !l2Only {
+			entry.L2Only = false
 		}
 	}
 
@@ -110,6 +133,33 @@ func (hm *HostManager) AddOrUpdateDCP(mac string, ip net.IP, name, vendorID, dev
 	}
 }
 
+// UpdateS7Info updates S7 specific info
+func (hm *HostManager) UpdateS7Info(mac string, orderCode string, isLegacy bool, isLocked bool) {
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+
+	info, exists := hm.hosts[mac]
+	if !exists {
+		return // Should exist if scanned
+	}
+
+	if orderCode != "" {
+		if info.Model != "" {
+			info.Model = info.Model + " / " + orderCode
+		} else {
+			info.Model = orderCode
+		}
+	}
+	
+	if isLegacy {
+		info.Model = info.Model + " (S7-200 Smart/Legacy)"
+	}
+	
+	if isLocked {
+		info.Model = info.Model + " [S7 Locked]"
+	}
+}
+
 // GetHosts 返回所有主机的快照列表
 func (hm *HostManager) GetHosts() []*hostInfo {
 	hm.mu.RLock()
@@ -120,4 +170,31 @@ func (hm *HostManager) GetHosts() []*hostInfo {
 		result = append(result, info)
 	}
 	return result
+}
+
+func findIPEntry(entries []hostIP, ip net.IP) *hostIP {
+	for i := range entries {
+		if entries[i].IP != nil && entries[i].IP.Equal(ip) {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+func cloneIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	dup := make([]byte, len(ip))
+	copy(dup, ip)
+	return net.IP(dup)
+}
+
+func cloneMask(mask net.IPMask) net.IPMask {
+	if mask == nil {
+		return nil
+	}
+	dup := make([]byte, len(mask))
+	copy(dup, mask)
+	return net.IPMask(dup)
 }

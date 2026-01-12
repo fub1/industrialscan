@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"arp-scan/dcp"
+	"arp-scan/s7"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -40,13 +41,28 @@ const (
 	maxBannerLength       = 160
 )
 
+type ipSource uint8
+
+const (
+	ipSourceARP ipSource = 1 << iota
+	ipSourceDCP
+)
+
+type hostIP struct {
+	IP      net.IP
+	Mask    net.IPMask
+	Gateway net.IP
+	Source  ipSource
+	L2Only  bool
+}
+
 type hostInfo struct {
 	MAC          string
 	Vendor       string
 	ICMP         bool
 	Names        []string
 	Services     []serviceInfo
-	IPs          []net.IP
+	IPs          []hostIP
 	ProfinetName string
 	Model        string
 }
@@ -81,10 +97,13 @@ type hostResult struct {
 	ip       string
 	mac      string
 	vendor   string
+	model    string
 	icmp     bool
 	names    []string
 	services []serviceInfo
 	ipValue  uint32
+	l2Only   bool
+	macValue uint64
 }
 
 var defaultServiceProbes = []serviceProbe{
@@ -115,6 +134,7 @@ func main() {
 	maskFlag := flag.Int("mask", defaultMask, "Subnet mask bits (e.g., 16)")
 	ifaceFlag := flag.String("iface", "", "Interface name or index")
 	workersFlag := flag.Int("workers", defaultWorkers, "Number of concurrent workers")
+	scanS7Flag := flag.Bool("scan-s7", false, "Force S7 scan even without Siemens hints")
 	flag.Parse()
 
 	if *maskFlag < 0 || *maskFlag > 32 {
@@ -176,9 +196,11 @@ func main() {
 	var outputMu sync.Mutex
 	var sent uint64
 	var sendErrors uint64
+	var arpSeen uint32
+	var dcpSeen uint32
 
 	captureDone := make(chan struct{})
-	go captureReplies(handle, start, end, manufDB, hm, &outputMu, captureDone)
+	go captureReplies(handle, start, end, manufDB, hm, &arpSeen, &outputMu, captureDone)
 
 	progressDone := make(chan struct{})
 	go progressLoop(total, &sent, progressDone, &outputMu)
@@ -200,7 +222,16 @@ func main() {
 	go func() {
 		defer dcpWg.Done()
 		for res := range dcpResults {
-			hm.AddOrUpdateDCP(res.MAC, res.IP, res.Name, res.VendorID, res.DeviceID)
+			atomic.StoreUint32(&dcpSeen, 1)
+			l2Only := true
+			if res.IP != nil {
+				if ip4 := res.IP.To4(); ip4 != nil {
+					if !ip4.IsUnspecified() && ipInRange(ip4, start, end) {
+						l2Only = false
+					}
+				}
+			}
+			hm.AddOrUpdateDCP(res.MAC, res.IP, res.Mask, res.Gateway, res.Name, res.VendorID, res.DeviceID, l2Only)
 		}
 	}()
 
@@ -237,9 +268,17 @@ func main() {
 	fmt.Printf("\nARP scan complete. Hosts found: %d\n", len(hosts))
 	outputMu.Unlock()
 
+	if atomic.LoadUint32(&arpSeen) == 1 && atomic.LoadUint32(&dcpSeen) == 0 {
+		if srcIP != nil && !srcIP.IsLoopback() {
+			outputMu.Lock()
+			fmt.Println("检测到 Windows 防火墙可能阻止了 DCP 广播响应 (EtherType 0x8892)，请尝试关闭防火墙或添加例外。")
+			outputMu.Unlock()
+		}
+	}
+
 	postScan := postScanStatus{}
 	if len(hosts) > 0 {
-		postScan = runPostScanStages(dev.Name, srcMAC, srcIP4, hm, *workersFlag, &outputMu)
+		postScan = runPostScanStages(dev.Name, srcMAC, srcIP4, hm, *workersFlag, *scanS7Flag, &outputMu)
 	}
 
 	outputMu.Lock()
@@ -248,7 +287,7 @@ func main() {
 		results := sortedResults(hosts)
 		fmt.Printf("\nFinal results (%d hosts):\n", len(results))
 		printFinalResults(results, postScan)
-		printWarnings(results)
+		printWarnings(hosts)
 	}
 	if sendErrors > 0 {
 		fmt.Printf("Send errors: %d (some requests may have been dropped)\n", sendErrors)
@@ -467,7 +506,7 @@ func worker(handle *pcap.Handle, sendMu *sync.Mutex, jobs <-chan uint32, srcMAC 
 	}
 }
 
-func captureReplies(handle *pcap.Handle, start, end uint32, manufDB *vendorLookup, hm *HostManager, outputMu *sync.Mutex, done chan<- struct{}) {
+func captureReplies(handle *pcap.Handle, start, end uint32, manufDB *vendorLookup, hm *HostManager, arpSeen *uint32, outputMu *sync.Mutex, done chan<- struct{}) {
 	defer close(done)
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	for packet := range packetSource.Packets() {
@@ -494,6 +533,9 @@ func captureReplies(handle *pcap.Handle, start, end uint32, manufDB *vendorLooku
 		_, isNewIP := hm.AddOrUpdateARP(macVal, replyIP, vendor)
 
 		if isNewIP {
+			if arpSeen != nil {
+				atomic.StoreUint32(arpSeen, 1)
+			}
 			outputMu.Lock()
 			fmt.Printf("[FOUND] %s - %s - %s\n", ipKey, macVal, vendor)
 			outputMu.Unlock()
@@ -538,7 +580,7 @@ func printProgress(total, sent uint64, outputMu *sync.Mutex) {
 	outputMu.Unlock()
 }
 
-func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, hm *HostManager, workers int, outputMu *sync.Mutex) postScanStatus {
+func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, hm *HostManager, workers int, scanS7 bool, outputMu *sync.Mutex) postScanStatus {
 	targets := buildTargets(hm)
 	if len(targets) == 0 {
 		return postScanStatus{}
@@ -577,9 +619,6 @@ func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, hm
 			continue
 		}
 		
-		// Use a simple lock on the hostInfo if we had one, but we are single threaded here (main goroutine).
-		// However, since we are appending slices, let's be careful.
-		
 		if icmpOK && icmpReplies[target.Key] {
 			info.ICMP = true
 		}
@@ -590,9 +629,18 @@ func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, hm
 			info.Services = append(info.Services, services...)
 		}
 	}
-	
-	// Deduplicate names/services per host? 
-	// For now, let's leave it as is. normalizeNames does some dedupe.
+
+	// Stage: S7 Deep Scan
+	outputMu.Lock()
+	fmt.Println("Stage: S7 Deep Scan (Siemens)")
+	outputMu.Unlock()
+
+	s7Targets := buildS7Targets(hm, scanS7)
+	if len(s7Targets) > 0 {
+		s7.Scan(s7Targets, 5, func(mac, code string, legacy, locked bool) {
+			hm.UpdateS7Info(mac, code, legacy, locked)
+		})
+	}
 
 	return postScanStatus{
 		icmp:     icmpOK,
@@ -612,16 +660,70 @@ func buildTargets(hm *HostManager) []hostTarget {
 				mac = parsed
 			}
 		}
-		for _, ip := range info.IPs {
+		for _, entry := range info.IPs {
+			if entry.L2Only || entry.IP == nil {
+				continue
+			}
+			ip4 := entry.IP.To4()
+			if ip4 == nil || ip4.IsUnspecified() {
+				continue
+			}
 			targets = append(targets, hostTarget{
-				Key:  ip.String(),
-				IP:   ip,
+				Key:  ip4.String(),
+				IP:   ip4,
 				MAC:  mac,
 				Info: info,
 			})
 		}
 	}
 	return targets
+}
+
+func buildS7Targets(hm *HostManager, force bool) []s7.ScanTarget {
+	hosts := hm.GetHosts()
+	var targets []s7.ScanTarget
+	for _, h := range hosts {
+		if !force {
+			isSiemens := strings.Contains(strings.ToLower(h.Vendor), "siemens")
+			if !isSiemens && strings.Contains(h.Model, "VID:0x002A") {
+				isSiemens = true
+			}
+			if !isSiemens && isSiemensOUI(h.MAC) {
+				isSiemens = true
+			}
+			if !isSiemens {
+				continue
+			}
+		}
+
+		for _, entry := range h.IPs {
+			if entry.L2Only || entry.IP == nil {
+				continue
+			}
+			ip4 := entry.IP.To4()
+			if ip4 == nil || ip4.IsUnspecified() {
+				continue
+			}
+			targets = append(targets, s7.ScanTarget{MAC: h.MAC, IP: ip4})
+		}
+	}
+	return targets
+}
+
+func isSiemensOUI(mac string) bool {
+	if mac == "" {
+		return false
+	}
+	lower := strings.ToLower(mac)
+	siemensOUIs := []string{
+		"00:1c:06",
+	}
+	for _, oui := range siemensOUIs {
+		if strings.HasPrefix(lower, oui) {
+			return true
+		}
+	}
+	return false
 }
 
 func runICMPProbe(devName string, srcMAC net.HardwareAddr, srcIP net.IP, targets []hostTarget, outputMu *sync.Mutex) (map[string]bool, bool) {
@@ -861,6 +963,9 @@ func printFinalResults(results []hostResult, status postScanStatus) {
 		fmt.Printf("[%d] %s\n", i+1, result.ip)
 		printKeyValue(labelWidth, "MAC", result.mac)
 		printKeyValue(labelWidth, "Vendor", result.vendor)
+		if result.model != "" {
+			printKeyValue(labelWidth, "Model", result.model)
+		}
 		if status.icmp {
 			printKeyValue(labelWidth, "ICMP", yesNo(result.icmp))
 		}
@@ -894,9 +999,9 @@ func printBannerLines(labelWidth int, services []serviceInfo) {
 	}
 }
 
-func printWarnings(results []hostResult) {
-	duplicateLines := buildDuplicateMacWarnings(results)
-	similarLines := buildSimilarMacWarnings(results)
+func printWarnings(hosts []*hostInfo) {
+	duplicateLines := buildDuplicateMacWarnings(hosts)
+	similarLines := buildSimilarMacWarnings(hosts)
 	if len(duplicateLines) == 0 && len(similarLines) == 0 {
 		return
 	}
@@ -915,21 +1020,32 @@ func printWarnings(results []hostResult) {
 	}
 }
 
-func buildDuplicateMacWarnings(results []hostResult) []string {
-	macToIPs := make(map[string][]string)
-	for _, result := range results {
-		if result.mac == "" {
-			continue
-		}
-		macToIPs[result.mac] = append(macToIPs[result.mac], result.ip)
-	}
-
+func buildDuplicateMacWarnings(hosts []*hostInfo) []string {
 	lines := make([]string, 0)
-	for mac, ips := range macToIPs {
-		if len(ips) < 2 {
+	for _, host := range hosts {
+		if host == nil || host.MAC == "" {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%s -> %s", mac, strings.Join(ips, ", ")))
+		ipSet := make(map[string]struct{})
+		for _, entry := range host.IPs {
+			if entry.L2Only || entry.IP == nil {
+				continue
+			}
+			ip4 := entry.IP.To4()
+			if ip4 == nil {
+				continue
+			}
+			ipSet[ip4.String()] = struct{}{}
+		}
+		if len(ipSet) < 2 {
+			continue
+		}
+		ips := make([]string, 0, len(ipSet))
+		for ip := range ipSet {
+			ips = append(ips, ip)
+		}
+		sort.Strings(ips)
+		lines = append(lines, fmt.Sprintf("%s -> %s", host.MAC, strings.Join(ips, ", ")))
 	}
 	sort.Strings(lines)
 	return lines
@@ -940,22 +1056,22 @@ type macEntry struct {
 	value uint64
 }
 
-func buildSimilarMacWarnings(results []hostResult) []string {
-	entries := make([]macEntry, 0, len(results))
+func buildSimilarMacWarnings(hosts []*hostInfo) []string {
+	entries := make([]macEntry, 0, len(hosts))
 	seen := make(map[string]struct{})
-	for _, result := range results {
-		if result.mac == "" {
+	for _, host := range hosts {
+		if host == nil || host.MAC == "" {
 			continue
 		}
-		if _, ok := seen[result.mac]; ok {
+		if _, ok := seen[host.MAC]; ok {
 			continue
 		}
-		addr, err := net.ParseMAC(result.mac)
+		addr, err := net.ParseMAC(host.MAC)
 		if err != nil {
 			continue
 		}
-		seen[result.mac] = struct{}{}
-		entries = append(entries, macEntry{mac: result.mac, value: macToUint64(addr)})
+		seen[host.MAC] = struct{}{}
+		entries = append(entries, macEntry{mac: host.MAC, value: macToUint64(addr)})
 	}
 
 	if len(entries) < 2 {
@@ -23068,6 +23184,43 @@ func macToUint64(mac net.HardwareAddr) uint64 {
 	return value
 }
 
+func formatResultIP(entry hostIP) (string, uint32, bool) {
+	if entry.IP == nil {
+		return "[No IP]", 0, true
+	}
+	ip4 := entry.IP.To4()
+	if ip4 == nil {
+		return "", 0, true
+	}
+	if entry.L2Only {
+		if ip4.IsUnspecified() {
+			return "[No IP]", 0, true
+		}
+		return fmt.Sprintf("%s [L2 Only]", ip4.String()), 0, true
+	}
+	if ip4.IsUnspecified() {
+		return "[No IP]", 0, true
+	}
+	return ip4.String(), ipToUint32(ip4), false
+}
+
+func pickL2OnlyEntry(entries []hostIP) hostIP {
+	for _, entry := range entries {
+		if entry.IP == nil {
+			continue
+		}
+		ip4 := entry.IP.To4()
+		if ip4 == nil || ip4.IsUnspecified() {
+			continue
+		}
+		return entry
+	}
+	if len(entries) > 0 {
+		return entries[0]
+	}
+	return hostIP{}
+}
+
 func sortedResults(hosts []*hostInfo) []hostResult {
 	results := make([]hostResult, 0, len(hosts))
 	for _, info := range hosts {
@@ -23086,23 +23239,74 @@ func sortedResults(hosts []*hostInfo) []hostResult {
 			vendor = unknownVendor
 		}
 
-		for _, ip := range info.IPs {
-			ip4 := ip.To4()
-			if ip4 == nil {
+		macValue := uint64(0)
+		if parsed, err := net.ParseMAC(info.MAC); err == nil {
+			macValue = macToUint64(parsed)
+		}
+
+		hasValidIP := false
+		for _, entry := range info.IPs {
+			if entry.L2Only || entry.IP == nil {
 				continue
 			}
-			results = append(results, hostResult{
-				ip:       ip4.String(),
-				mac:      info.MAC,
-				vendor:   vendor,
-				icmp:     info.ICMP,
-				names:    names,
-				services: services,
-				ipValue:  ipToUint32(ip4),
-			})
+			ip4 := entry.IP.To4()
+			if ip4 == nil || ip4.IsUnspecified() {
+				continue
+			}
+			hasValidIP = true
+			break
 		}
+
+		if hasValidIP {
+			for _, entry := range info.IPs {
+				label, ipValue, l2Only := formatResultIP(entry)
+				if label == "" || l2Only {
+					continue
+				}
+				results = append(results, hostResult{
+					ip:       label,
+					mac:      info.MAC,
+					vendor:   vendor,
+					model:    info.Model,
+					icmp:     info.ICMP,
+					names:    names,
+					services: services,
+					ipValue:  ipValue,
+					l2Only:   l2Only,
+					macValue: macValue,
+				})
+			}
+			continue
+		}
+
+		entry := pickL2OnlyEntry(info.IPs)
+		label, ipValue, l2Only := formatResultIP(entry)
+		if label == "" {
+			continue
+		}
+		results = append(results, hostResult{
+			ip:       label,
+			mac:      info.MAC,
+			vendor:   vendor,
+			model:    info.Model,
+			icmp:     info.ICMP,
+			names:    names,
+			services: services,
+			ipValue:  ipValue,
+			l2Only:   l2Only,
+			macValue: macValue,
+		})
 	}
 	sort.Slice(results, func(i, j int) bool {
+		if results[i].l2Only != results[j].l2Only {
+			return !results[i].l2Only
+		}
+		if results[i].l2Only {
+			if results[i].macValue != results[j].macValue {
+				return results[i].macValue < results[j].macValue
+			}
+			return results[i].ip < results[j].ip
+		}
 		return results[i].ipValue < results[j].ipValue
 	})
 	return results

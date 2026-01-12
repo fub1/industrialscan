@@ -21,7 +21,7 @@ func TestHostManager_AddOrUpdateARP(t *testing.T) {
 	if hosts[0].MAC != mac {
 		t.Errorf("Expected MAC %s, got %s", mac, hosts[0].MAC)
 	}
-	if len(hosts[0].IPs) != 1 || !hosts[0].IPs[0].Equal(ip1) {
+	if len(hosts[0].IPs) != 1 || !hosts[0].IPs[0].IP.Equal(ip1) {
 		t.Errorf("IP verification failed")
 	}
 
