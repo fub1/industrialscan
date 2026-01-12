@@ -135,6 +135,7 @@ func main() {
 	ifaceFlag := flag.String("iface", "", "Interface name or index")
 	workersFlag := flag.Int("workers", defaultWorkers, "Number of concurrent workers")
 	scanS7Flag := flag.Bool("scan-s7", false, "Force S7 scan even without Siemens hints")
+	dcpOnlyFlag := flag.Bool("dcp-only", false, "Run DCP scan only (skip ARP and post-scan tasks)")
 	flag.Parse()
 
 	if *maskFlag < 0 || *maskFlag > 32 {
@@ -168,10 +169,21 @@ func main() {
 		fatalf("%v", err)
 	}
 
-	srcMAC, err := findMACByIP(srcIP)
+	dcpOnly := *dcpOnlyFlag
+	if srcIP == nil || srcIP.To4() == nil {
+		if !dcpOnly {
+			fmt.Fprintln(os.Stderr, "warning: interface has no IPv4; switching to DCP-only mode")
+		}
+		dcpOnly = true
+	}
+
+	srcMAC, err := findMACByDevice(dev, srcIP)
 	if err != nil {
 		fatalf("failed to resolve interface MAC: %v", err)
 	}
+
+	srcIP4 := srcIP.To4()
+	arpEnabled := !dcpOnly && srcIP4 != nil
 
 	manufDB, err := loadEmbeddedMacCSV()
 	if err != nil {
@@ -179,17 +191,12 @@ func main() {
 	}
 
 	fmt.Printf("Interface : %s (%s)\n", dev.Name, dev.Description)
-	fmt.Printf("Source    : %s / %s\n", srcIP.String(), srcMAC.String())
+	fmt.Printf("Source    : %s / %s\n", formatIP(srcIP), srcMAC.String())
 	fmt.Printf("Target    : %s/%d (%s - %s)\n", networkIP.String(), *maskFlag, uint32ToIP(start), uint32ToIP(end))
-	fmt.Printf("Workers   : %d\n\n", *workersFlag)
-
-	handle, err := pcap.OpenLive(dev.Name, 65536, true, pcap.BlockForever)
-	if err != nil {
-		fatalf("failed to open interface: %v", err)
-	}
-
-	if err := handle.SetBPFFilter("arp and arp[6:2] = 2"); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to set BPF filter: %v\n", err)
+	if arpEnabled {
+		fmt.Printf("Workers   : %d\n\n", *workersFlag)
+	} else {
+		fmt.Printf("Workers   : 0 (ARP disabled)\n\n")
 	}
 
 	hm := NewHostManager()
@@ -199,11 +206,25 @@ func main() {
 	var arpSeen uint32
 	var dcpSeen uint32
 
-	captureDone := make(chan struct{})
-	go captureReplies(handle, start, end, manufDB, hm, &arpSeen, &outputMu, captureDone)
+	var handle *pcap.Handle
+	var captureDone chan struct{}
+	var progressDone chan struct{}
+	if arpEnabled {
+		handle, err = pcap.OpenLive(dev.Name, 65536, true, pcap.BlockForever)
+		if err != nil {
+			fatalf("failed to open interface: %v", err)
+		}
 
-	progressDone := make(chan struct{})
-	go progressLoop(total, &sent, progressDone, &outputMu)
+		if err := handle.SetBPFFilter("arp and arp[6:2] = 2"); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to set BPF filter: %v\n", err)
+		}
+
+		captureDone = make(chan struct{})
+		go captureReplies(handle, start, end, manufDB, hm, &arpSeen, &outputMu, captureDone)
+
+		progressDone = make(chan struct{})
+		go progressLoop(total, &sent, progressDone, &outputMu)
+	}
 
 	// Start DCP Scan (Layer 2)
 	dcpResults := make(chan dcp.ScanResult, 100)
@@ -235,37 +256,44 @@ func main() {
 		}
 	}()
 
-	jobs := make(chan uint32, *workersFlag*2)
-	var wg sync.WaitGroup
-	sendMu := &sync.Mutex{}
-	srcIP4 := srcIP.To4()
+	if arpEnabled {
+		jobs := make(chan uint32, *workersFlag*2)
+		var wg sync.WaitGroup
+		sendMu := &sync.Mutex{}
 
-	for i := 0; i < *workersFlag; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			worker(handle, sendMu, jobs, srcMAC, srcIP4, &sent, &sendErrors)
-		}()
-	}
-
-	for ip := start; ; ip++ {
-		jobs <- ip
-		if ip == end {
-			break
+		for i := 0; i < *workersFlag; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				worker(handle, sendMu, jobs, srcMAC, srcIP4, &sent, &sendErrors)
+			}()
 		}
-	}
-	close(jobs)
 
-	wg.Wait()
-	time.Sleep(2 * time.Second)
-	close(progressDone)
+		for ip := start; ; ip++ {
+			jobs <- ip
+			if ip == end {
+				break
+			}
+		}
+		close(jobs)
+
+		wg.Wait()
+		time.Sleep(2 * time.Second)
+		close(progressDone)
+	}
 	dcpWg.Wait() // Wait for DCP scan to complete
-	handle.Close()
-	<-captureDone
+	if arpEnabled {
+		handle.Close()
+		<-captureDone
+	}
 
 	outputMu.Lock()
 	hosts := hm.GetHosts()
-	fmt.Printf("\nARP scan complete. Hosts found: %d\n", len(hosts))
+	scanLabel := "ARP/DCP scan"
+	if dcpOnly {
+		scanLabel = "DCP scan"
+	}
+	fmt.Printf("\n%s complete. Hosts found: %d\n", scanLabel, len(hosts))
 	outputMu.Unlock()
 
 	if atomic.LoadUint32(&arpSeen) == 1 && atomic.LoadUint32(&dcpSeen) == 0 {
@@ -277,7 +305,7 @@ func main() {
 	}
 
 	postScan := postScanStatus{}
-	if len(hosts) > 0 {
+	if len(hosts) > 0 && arpEnabled {
 		postScan = runPostScanStages(dev.Name, srcMAC, srcIP4, hm, *workersFlag, *scanS7Flag, &outputMu)
 	}
 
@@ -367,9 +395,6 @@ func pickDeviceByIndex(devs []pcap.Interface, index int) (pcap.Interface, net.IP
 	}
 	dev := devs[index]
 	ip := firstIPv4(dev.Addresses)
-	if ip == nil {
-		return pcap.Interface{}, nil, fmt.Errorf("interface %q has no IPv4 address", dev.Name)
-	}
 	return dev, ip, nil
 }
 
@@ -430,10 +455,29 @@ func promptIndex(total int) (int, error) {
 	return normalizeIndex(index, total)
 }
 
+func findMACByDevice(dev pcap.Interface, preferredIP net.IP) (net.HardwareAddr, error) {
+	if preferredIP != nil {
+		if mac, err := findMACByIP(preferredIP); err == nil {
+			return mac, nil
+		}
+	}
+	for _, addr := range dev.Addresses {
+		if addr.IP == nil {
+			continue
+		}
+		if mac, err := findMACByIP(addr.IP); err == nil {
+			return mac, nil
+		}
+	}
+	if mac, err := findMACByName(dev.Name); err == nil {
+		return mac, nil
+	}
+	return nil, errors.New("unable to resolve interface MAC address")
+}
+
 func findMACByIP(ip net.IP) (net.HardwareAddr, error) {
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return nil, errors.New("interface has no IPv4 address")
+	if ip == nil {
+		return nil, errors.New("no IP provided")
 	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -445,25 +489,67 @@ func findMACByIP(ip net.IP) (net.HardwareAddr, error) {
 			continue
 		}
 		for _, addr := range addrs {
-			switch v := addr.(type) {
-			case *net.IPNet:
-				if v.IP.To4() != nil && v.IP.Equal(ip4) {
-					if len(iface.HardwareAddr) == 0 {
-						return nil, errors.New("matched interface has no MAC address")
-					}
-					return iface.HardwareAddr, nil
+			addrIP := extractIP(addr)
+			if addrIP == nil {
+				continue
+			}
+			if addrIP.Equal(ip) {
+				if len(iface.HardwareAddr) == 0 {
+					return nil, errors.New("matched interface has no MAC address")
 				}
-			case *net.IPAddr:
-				if v.IP.To4() != nil && v.IP.Equal(ip4) {
-					if len(iface.HardwareAddr) == 0 {
-						return nil, errors.New("matched interface has no MAC address")
-					}
-					return iface.HardwareAddr, nil
-				}
+				return iface.HardwareAddr, nil
 			}
 		}
 	}
-	return nil, fmt.Errorf("unable to match interface by IP %s", ip4.String())
+	return nil, fmt.Errorf("unable to match interface by IP %s", ip.String())
+}
+
+func findMACByName(name string) (net.HardwareAddr, error) {
+	normalized := normalizeIfaceID(name)
+	if normalized == "" {
+		return nil, errors.New("empty interface name")
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	for _, iface := range ifaces {
+		if normalizeIfaceID(iface.Name) == normalized {
+			if len(iface.HardwareAddr) == 0 {
+				return nil, errors.New("matched interface has no MAC address")
+			}
+			return iface.HardwareAddr, nil
+		}
+	}
+	return nil, fmt.Errorf("unable to match interface by name %q", name)
+}
+
+func normalizeIfaceID(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	lower = strings.TrimPrefix(lower, "rpcap://")
+	lower = strings.TrimPrefix(lower, "\\\\device\\\\npf_")
+	lower = strings.TrimPrefix(lower, "\\\\device\\\\")
+	lower = strings.TrimPrefix(lower, "npf_")
+	lower = strings.Trim(lower, "{}")
+	return lower
+}
+
+func extractIP(addr net.Addr) net.IP {
+	switch v := addr.(type) {
+	case *net.IPNet:
+		return v.IP
+	case *net.IPAddr:
+		return v.IP
+	default:
+		return nil
+	}
+}
+
+func formatIP(ip net.IP) string {
+	if ip == nil {
+		return "N/A"
+	}
+	return ip.String()
 }
 
 func worker(handle *pcap.Handle, sendMu *sync.Mutex, jobs <-chan uint32, srcMAC net.HardwareAddr, srcIP net.IP, sent *uint64, sendErrors *uint64) {
