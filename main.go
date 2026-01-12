@@ -44,6 +44,7 @@ type hostInfo struct {
 	ICMP     bool
 	Names    []string
 	Services []serviceInfo
+	IPs      []net.IP // Multiple IPs associated with this MAC
 }
 
 type serviceInfo struct {
@@ -53,9 +54,10 @@ type serviceInfo struct {
 }
 
 type hostTarget struct {
-	Key string
-	IP  net.IP
-	MAC net.HardwareAddr
+	Key  string
+	IP   net.IP
+	MAC  net.HardwareAddr
+	Info *hostInfo
 }
 
 type serviceProbe struct {
@@ -166,14 +168,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "warning: failed to set BPF filter: %v\n", err)
 	}
 
-	found := make(map[string]*hostInfo)
-	var foundMu sync.Mutex
+	hm := NewHostManager()
 	var outputMu sync.Mutex
 	var sent uint64
 	var sendErrors uint64
 
 	captureDone := make(chan struct{})
-	go captureReplies(handle, start, end, manufDB, found, &foundMu, &outputMu, captureDone)
+	go captureReplies(handle, start, end, manufDB, hm, &outputMu, captureDone)
 
 	progressDone := make(chan struct{})
 	go progressLoop(total, &sent, progressDone, &outputMu)
@@ -206,17 +207,19 @@ func main() {
 	<-captureDone
 
 	outputMu.Lock()
-	fmt.Printf("\nARP scan complete. Hosts found: %d\n", len(found))
+	hosts := hm.GetHosts()
+	fmt.Printf("\nARP scan complete. Hosts found: %d\n", len(hosts))
 	outputMu.Unlock()
 
 	postScan := postScanStatus{}
-	if len(found) > 0 {
-		postScan = runPostScanStages(dev.Name, srcMAC, srcIP4, found, *workersFlag, &outputMu)
+	if len(hosts) > 0 {
+		postScan = runPostScanStages(dev.Name, srcMAC, srcIP4, hm, *workersFlag, &outputMu)
 	}
 
 	outputMu.Lock()
-	if len(found) > 0 {
-		results := sortedResults(found)
+	hosts = hm.GetHosts()
+	if len(hosts) > 0 {
+		results := sortedResults(hosts)
 		fmt.Printf("\nFinal results (%d hosts):\n", len(results))
 		printFinalResults(results, postScan)
 		printWarnings(results)
@@ -438,7 +441,7 @@ func worker(handle *pcap.Handle, sendMu *sync.Mutex, jobs <-chan uint32, srcMAC 
 	}
 }
 
-func captureReplies(handle *pcap.Handle, start, end uint32, manufDB *vendorLookup, found map[string]*hostInfo, foundMu *sync.Mutex, outputMu *sync.Mutex, done chan<- struct{}) {
+func captureReplies(handle *pcap.Handle, start, end uint32, manufDB *vendorLookup, hm *HostManager, outputMu *sync.Mutex, done chan<- struct{}) {
 	defer close(done)
 	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
 	for packet := range packetSource.Packets() {
@@ -462,14 +465,9 @@ func captureReplies(handle *pcap.Handle, start, end uint32, manufDB *vendorLooku
 		macVal := replyMAC.String()
 		vendor := lookupVendor(manufDB, replyMAC)
 
-		foundMu.Lock()
-		_, exists := found[ipKey]
-		if !exists {
-			found[ipKey] = &hostInfo{MAC: macVal, Vendor: vendor}
-		}
-		foundMu.Unlock()
+		_, isNewIP := hm.AddOrUpdateARP(macVal, replyIP, vendor)
 
-		if !exists {
+		if isNewIP {
 			outputMu.Lock()
 			fmt.Printf("[FOUND] %s - %s - %s\n", ipKey, macVal, vendor)
 			outputMu.Unlock()
@@ -514,8 +512,8 @@ func printProgress(total, sent uint64, outputMu *sync.Mutex) {
 	outputMu.Unlock()
 }
 
-func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, found map[string]*hostInfo, workers int, outputMu *sync.Mutex) postScanStatus {
-	targets := buildTargets(found)
+func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, hm *HostManager, workers int, outputMu *sync.Mutex) postScanStatus {
+	targets := buildTargets(hm)
 	if len(targets) == 0 {
 		return postScanStatus{}
 	}
@@ -542,21 +540,33 @@ func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, fo
 	outputMu.Unlock()
 	serviceResults := scanServices(targets, postWorkers, serviceConnectTimeout, bannerReadTimeout)
 
+	// Update hostInfo with results
+	// Since multiple IPs might map to one hostInfo, we need to be careful with concurrency if we were parallel, 
+	// but here we are serial in updating.
+	// We also need to avoid clearing existing data if we are iterating.
+	// For simplicity, we just aggregate.
 	for _, target := range targets {
-		info := found[target.Key]
+		info := target.Info
 		if info == nil {
 			continue
 		}
+		
+		// Use a simple lock on the hostInfo if we had one, but we are single threaded here (main goroutine).
+		// However, since we are appending slices, let's be careful.
+		
 		if icmpOK && icmpReplies[target.Key] {
 			info.ICMP = true
 		}
 		if names := nameResults[target.Key]; len(names) > 0 {
-			info.Names = names
+			info.Names = append(info.Names, names...)
 		}
 		if services := serviceResults[target.Key]; len(services) > 0 {
-			info.Services = services
+			info.Services = append(info.Services, services...)
 		}
 	}
+	
+	// Deduplicate names/services per host? 
+	// For now, let's leave it as is. normalizeNames does some dedupe.
 
 	return postScanStatus{
 		icmp:     icmpOK,
@@ -565,25 +575,25 @@ func runPostScanStages(devName string, srcMAC net.HardwareAddr, srcIP net.IP, fo
 	}
 }
 
-func buildTargets(found map[string]*hostInfo) []hostTarget {
-	targets := make([]hostTarget, 0, len(found))
-	for ipKey, info := range found {
-		ip := net.ParseIP(ipKey).To4()
-		if ip == nil {
-			continue
-		}
+func buildTargets(hm *HostManager) []hostTarget {
+	hosts := hm.GetHosts()
+	targets := make([]hostTarget, 0, len(hosts))
+	for _, info := range hosts {
 		var mac net.HardwareAddr
-		if info != nil && info.MAC != "" {
+		if info.MAC != "" {
 			parsed, err := net.ParseMAC(info.MAC)
 			if err == nil {
 				mac = parsed
 			}
 		}
-		targets = append(targets, hostTarget{
-			Key: ipKey,
-			IP:  ip,
-			MAC: mac,
-		})
+		for _, ip := range info.IPs {
+			targets = append(targets, hostTarget{
+				Key:  ip.String(),
+				IP:   ip,
+				MAC:  mac,
+				Info: info,
+			})
+		}
 	}
 	return targets
 }
@@ -23032,34 +23042,39 @@ func macToUint64(mac net.HardwareAddr) uint64 {
 	return value
 }
 
-func sortedResults(found map[string]*hostInfo) []hostResult {
-	results := make([]hostResult, 0, len(found))
-	for ipKey, info := range found {
+func sortedResults(hosts []*hostInfo) []hostResult {
+	results := make([]hostResult, 0, len(hosts))
+	for _, info := range hosts {
 		if info == nil {
 			continue
 		}
-		ip := net.ParseIP(ipKey).To4()
-		if ip == nil {
-			continue
-		}
-		vendor := strings.TrimSpace(info.Vendor)
-		if vendor == "" {
-			vendor = unknownVendor
-		}
+		
 		names := append([]string(nil), info.Names...)
 		services := append([]serviceInfo(nil), info.Services...)
 		sort.Slice(services, func(i, j int) bool {
 			return services[i].Port < services[j].Port
 		})
-		results = append(results, hostResult{
-			ip:       ipKey,
-			mac:      info.MAC,
-			vendor:   vendor,
-			icmp:     info.ICMP,
-			names:    names,
-			services: services,
-			ipValue:  ipToUint32(ip),
-		})
+
+		vendor := strings.TrimSpace(info.Vendor)
+		if vendor == "" {
+			vendor = unknownVendor
+		}
+
+		for _, ip := range info.IPs {
+			ip4 := ip.To4()
+			if ip4 == nil {
+				continue
+			}
+			results = append(results, hostResult{
+				ip:       ip4.String(),
+				mac:      info.MAC,
+				vendor:   vendor,
+				icmp:     info.ICMP,
+				names:    names,
+				services: services,
+				ipValue:  ipToUint32(ip4),
+			})
+		}
 	}
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].ipValue < results[j].ipValue
