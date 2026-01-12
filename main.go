@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"arp-scan/dcp"
+
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
@@ -39,12 +41,14 @@ const (
 )
 
 type hostInfo struct {
-	MAC      string
-	Vendor   string
-	ICMP     bool
-	Names    []string
-	Services []serviceInfo
-	IPs      []net.IP // Multiple IPs associated with this MAC
+	MAC          string
+	Vendor       string
+	ICMP         bool
+	Names        []string
+	Services     []serviceInfo
+	IPs          []net.IP
+	ProfinetName string
+	Model        string
 }
 
 type serviceInfo struct {
@@ -179,6 +183,27 @@ func main() {
 	progressDone := make(chan struct{})
 	go progressLoop(total, &sent, progressDone, &outputMu)
 
+	// Start DCP Scan (Layer 2)
+	dcpResults := make(chan dcp.ScanResult, 100)
+	var dcpWg sync.WaitGroup
+	dcpWg.Add(1)
+
+	go func() {
+		// Run DCP scan for 4 seconds
+		if err := dcp.StartScan(dev.Name, srcMAC, 4*time.Second, dcpResults); err != nil {
+			// Fail silently or log if verbose?
+			// For now silent as it might be permission issue or non-profinet network
+		}
+		close(dcpResults)
+	}()
+
+	go func() {
+		defer dcpWg.Done()
+		for res := range dcpResults {
+			hm.AddOrUpdateDCP(res.MAC, res.IP, res.Name, res.VendorID, res.DeviceID)
+		}
+	}()
+
 	jobs := make(chan uint32, *workersFlag*2)
 	var wg sync.WaitGroup
 	sendMu := &sync.Mutex{}
@@ -203,6 +228,7 @@ func main() {
 	wg.Wait()
 	time.Sleep(2 * time.Second)
 	close(progressDone)
+	dcpWg.Wait() // Wait for DCP scan to complete
 	handle.Close()
 	<-captureDone
 

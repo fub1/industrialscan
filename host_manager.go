@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net"
 	"sync"
 )
@@ -60,6 +61,55 @@ func (hm *HostManager) AddOrUpdateARP(mac string, ip net.IP, vendor string) (boo
 	return isNewHost, isNewIP
 }
 
+// AddOrUpdateDCP 处理 DCP 发现结果
+func (hm *HostManager) AddOrUpdateDCP(mac string, ip net.IP, name, vendorID, deviceID string) {
+	hm.mu.Lock()
+	defer hm.mu.Unlock()
+
+	info, exists := hm.hosts[mac]
+	if !exists {
+		info = &hostInfo{
+			MAC: mac,
+			IPs: []net.IP{}, 
+		}
+		hm.hosts[mac] = info
+	}
+
+	// Update IP if valid (DCP might return 0.0.0.0)
+	if ip != nil && !ip.IsUnspecified() {
+		exists := false
+		for _, existing := range info.IPs {
+			if existing.Equal(ip) {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			info.IPs = append(info.IPs, ip)
+		}
+	}
+
+	if name != "" {
+		info.ProfinetName = name
+		// Also add to Names for visibility
+		nameExists := false
+		for _, n := range info.Names {
+			if n == name {
+				nameExists = true
+				break
+			}
+		}
+		if !nameExists {
+			info.Names = append(info.Names, name)
+		}
+	}
+	
+	if vendorID != "" || deviceID != "" {
+		// If model is empty or just generic, update it
+		info.Model = fmt.Sprintf("VID:%s DID:%s", vendorID, deviceID)
+	}
+}
+
 // GetHosts 返回所有主机的快照列表
 func (hm *HostManager) GetHosts() []*hostInfo {
 	hm.mu.RLock()
@@ -67,9 +117,6 @@ func (hm *HostManager) GetHosts() []*hostInfo {
 
 	result := make([]*hostInfo, 0, len(hm.hosts))
 	for _, info := range hm.hosts {
-		// 返回指针的副本是不够的，因为 hostInfo 内部有 slice。
-		// 但为了简化，暂且认为调用者只读或 hostInfo 仅在后处理阶段修改
-		// 这里我们返回原指针，但在 post-scan 阶段需要注意并发
 		result = append(result, info)
 	}
 	return result
